@@ -171,3 +171,24 @@ def test_finf_without_extended_metrics():
     loaded = ndspy.nftr.NFTR(font.save())
     assert loaded.fontHeight is None
     assert loaded.save() == font.save()
+
+
+def test_standard_version_100():
+    font = ndspy.nftr.NFTR(_build_nftr())
+    font.version = 0x0100
+    data = font.save()
+    loaded = ndspy.nftr.NFTR(data)
+    assert loaded.gameFreakWidthData is None
+    assert loaded.glyphs[0].getPixels() == [0, 1, 2, 3]
+    assert loaded.widths[0].left == -1
+    assert loaded.save() == data
+
+
+@pytest.mark.parametrize('version', [0x0100, 0x0102])
+def test_invalid_declared_file_size(version):
+    font = ndspy.nftr.NFTR(_build_nftr())
+    font.version = version
+    data = bytearray(font.save())
+    struct.pack_into('<I', data, 8, len(data) - 8)
+    with pytest.raises(ValueError, match='header declares'):
+        ndspy.nftr.NFTR(data)

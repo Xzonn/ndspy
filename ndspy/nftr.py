@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import struct
+from collections import Counter
 from typing import TYPE_CHECKING
 
 from . import _common
@@ -290,6 +291,7 @@ class NFTR:
     glyphs: list[Glyph]
     widthBlocks: list[WidthBlock]
     mappingBlocks: list[MappingBlock]
+    gameFreakWidthData: bytes | None
 
     def __init__(self, data: bytes | None = None):
         self.version = 0x0102
@@ -315,6 +317,11 @@ class NFTR:
         self.glyphs = []
         self.widthBlocks = []
         self.mappingBlocks = []
+        self.gameFreakWidthData = None
+        self._fileSizeAdjustment = 0
+        self._cmapEndAtEOF = False
+        self._gameFreakGlyphWidths = ()
+        self._gameFreakAdvances = ()
 
         if data is not None:
             self._initFromData(data)
@@ -347,11 +354,6 @@ class NFTR:
             raise ValueError(f'Invalid NFTR byte-order mark value: {bom:#x}')
         if headerSize != 0x10:
             raise ValueError(f'Unsupported NFTR header size: {headerSize:#x}')
-        if fileSize != len(data):
-            raise ValueError(
-                f'NFTR header declares {fileSize} bytes, but input has '
-                f'{len(data)} bytes')
-
         finfSize, _ = _readBlockHeader(
             data, headerSize, se, b'FINF', self.reversedMagic)
         if finfSize not in (0x1C, 0x20):
@@ -401,6 +403,21 @@ class NFTR:
             raise ValueError(f'Unsupported NFTR glyph bit depth: {self.bpp}')
         minimumGlyphLength = (
             self.glyphWidth * self.glyphHeight * self.bpp + 7) // 8
+        if self.version == 0x0100 and cwdhDataOffset:
+            cwdhSize, _ = _readBlockHeader(
+                data, cwdhDataOffset - 8, se, b'CWDH', self.reversedMagic)
+            if (cwdhSize >= 24
+                    and self.glyphDataLength == minimumGlyphLength + 3
+                    and struct.unpack_from(se + 'I', data, cwdhDataOffset + 4)[0] == 16):
+                self.gameFreakWidthData = data[
+                    cwdhDataOffset:cwdhDataOffset - 8 + cwdhSize]
+                if fileSize != len(data):
+                    self._fileSizeAdjustment = cwdhSize - 16
+                self.glyphDataLength -= 3
+        if fileSize != len(data) - self._fileSizeAdjustment:
+            raise ValueError(
+                f'NFTR header declares {fileSize} bytes, but input has '
+                f'{len(data)} bytes')
         if self.glyphDataLength < minimumGlyphLength:
             raise ValueError(
                 f'NFTR CGLP cell length {self.glyphDataLength} is too small '
@@ -410,13 +427,20 @@ class NFTR:
             raise ValueError('NFTR CGLP cell length cannot be zero')
 
         glyphData = data[cglpOffset + 0x10:cglpOffset + cglpSize]
-        glyphCount, trailingLength = divmod(len(glyphData), self.glyphDataLength)
+        inlineWidths = self.gameFreakWidthData is not None
+        cellLength = self.glyphDataLength + (3 if inlineWidths else 0)
+        glyphCount, trailingLength = divmod(len(glyphData), cellLength)
         if trailingLength > 3 or (
                 trailingLength and any(glyphData[-trailingLength:])):
             raise ValueError('NFTR CGLP data has invalid trailing bytes')
         self.glyphs = []
+        glyphWidths = []
         for index in range(glyphCount):
-            start = index * self.glyphDataLength
+            start = index * cellLength
+            if inlineWidths:
+                glyphWidths.append(CharacterWidth(*struct.unpack_from(
+                    se + 'bBB', glyphData, start)))
+                start += 3
             self.glyphs.append(Glyph(
                 self.glyphWidth,
                 self.glyphHeight,
@@ -425,8 +449,12 @@ class NFTR:
             ))
 
         self.widthBlocks = []
+        if inlineWidths:
+            self.widthBlocks.append(WidthBlock(0, glyphWidths))
+            self._gameFreakGlyphWidths = tuple(width.charWidth for width in glyphWidths)
+            self._gameFreakAdvances = self._readGameFreakAdvances(glyphCount)
         seenOffsets = set()
-        nextDataOffset = cwdhDataOffset
+        nextDataOffset = 0 if inlineWidths else cwdhDataOffset
         while nextDataOffset:
             if nextDataOffset in seenOffsets:
                 raise ValueError('Cycle found in NFTR CWDH block chain')
@@ -455,6 +483,9 @@ class NFTR:
         seenOffsets.clear()
         nextDataOffset = cmapDataOffset
         while nextDataOffset:
+            if inlineWidths and nextDataOffset == len(data) + 8:
+                self._cmapEndAtEOF = True
+                break
             if nextDataOffset in seenOffsets:
                 raise ValueError('Cycle found in NFTR CMAP block chain')
             seenOffsets.add(nextDataOffset)
@@ -525,7 +556,7 @@ class NFTR:
         if self.widthBlocks:
             declaredGlyphCount = max(
                 block.lastGlyphIndex for block in self.widthBlocks) + 1
-            glyphBytesLength = declaredGlyphCount * self.glyphDataLength
+            glyphBytesLength = declaredGlyphCount * cellLength
             if glyphBytesLength > len(glyphData):
                 raise ValueError(
                     'NFTR CWDH tables reference more glyphs than CGLP contains')
@@ -558,7 +589,7 @@ class NFTR:
     @property
     def widths(self) -> dict[int, CharacterWidth]:
         """
-        Return all CWDH entries as ``glyph index -> CharacterWidth``.
+        Return glyph metrics as ``glyph index -> CharacterWidth``.
         """
         output = {}
         for block in self.widthBlocks:
@@ -587,24 +618,32 @@ class NFTR:
             raise ValueError('NFTR glyph data length is too small')
 
         data = bytearray(0x10)
-        for glyph in self.glyphs:
+        inlineWidths = self.gameFreakWidthData is not None
+        widths = self.widths if inlineWidths else {}
+        for index, glyph in enumerate(self.glyphs):
             if (glyph.width, glyph.height, glyph.bpp) != (
                     self.glyphWidth, self.glyphHeight, self.bpp):
                 raise ValueError('NFTR contains inconsistent glyph dimensions or bit depths')
             if len(glyph.data) != self.glyphDataLength:
                 raise ValueError('NFTR contains inconsistent glyph data lengths')
+            if inlineWidths:
+                width = widths[index]
+                data.extend(struct.pack(
+                    se + 'bBB', width.left, width.glyphWidth, width.charWidth))
             data.extend(glyph.data)
-        while len(data) % 4:
+        size = len(data)
+        alignment = 2 if inlineWidths else 4
+        while len(data) % alignment:
             data.append(0)
         struct.pack_into(
             se + '4sIBBHHBB',
             data,
             0,
             magic,
-            len(data),
+            size if inlineWidths else len(data),
             self.glyphWidth,
             self.glyphHeight,
-            self.glyphDataLength,
+            self.glyphDataLength + (3 if inlineWidths else 0),
             self.cglpUnknown,
             self.bpp,
             self.rotation,
@@ -637,6 +676,93 @@ class NFTR:
             nextDataOffset,
         )
         return bytes(data)
+
+
+    def _readGameFreakAdvances(self, glyphCount: int) -> tuple[int, ...]:
+        data = self.gameFreakWidthData
+        width0, width1, width2, _, bitOffset, hashOffset, chainOffset = \
+            struct.unpack_from(self.endianness + '4BIII', data)
+        if not (16 <= bitOffset
+                and bitOffset + (glyphCount + 3) // 4 <= hashOffset
+                and hashOffset + 512 <= chainOffset <= len(data)):
+            raise ValueError('Game Freak width table offsets are out of range')
+        hashes = struct.unpack_from('512b', data, hashOffset)
+        chains = []
+        offset = chainOffset
+        for _ in range(max(0, -min(hashes))):
+            count = data[offset]
+            offset += 1
+            entries = {}
+            for _ in range(count):
+                index, width = struct.unpack_from('>HB', data, offset)
+                entries[index] = width
+                offset += 3
+            chains.append(entries)
+        commonWidths = (width0, width1, width2)
+        widths = []
+        for index in range(glyphCount):
+            selector = (data[bitOffset + index // 4] >> (6 - index % 4 * 2)) & 3
+            if selector < 3:
+                widths.append(commonWidths[selector])
+            else:
+                keyBit = ((index >> 12) ^ (index >> 11)
+                          ^ (index >> 10) ^ (index >> 9)) & 1
+                hashCode = (index & 0x1FF) ^ (keyBit << 3)
+                width = hashes[hashCode]
+                widths.append(width if width >= 0 else chains[-width - 1][index])
+        return tuple(widths)
+
+
+    def _saveGameFreakCWDH(self) -> bytes:
+        se = self.endianness
+        glyphWidths = self.widths
+        widths = tuple(glyphWidths[index].charWidth for index in range(len(self.glyphs)))
+        body = self.gameFreakWidthData
+        if widths != self._gameFreakGlyphWidths:
+            widths = tuple(
+                self._gameFreakAdvances[index]
+                if (index < len(self._gameFreakGlyphWidths)
+                    and width == self._gameFreakGlyphWidths[index]) else width
+                for index, width in enumerate(widths))
+            commonWidths = [width for width, _ in Counter(widths).most_common(3)]
+            commonWidths.extend([0] * (3 - len(commonWidths)))
+            selectors = bytearray((len(widths) + 3) // 4)
+            buckets = [[] for _ in range(512)]
+            for index, width in enumerate(widths):
+                if not 0 <= width <= 127:
+                    raise ValueError('Game Freak character advances must be between 0 and 127')
+                if width in commonWidths:
+                    selector = commonWidths.index(width)
+                else:
+                    selector = 3
+                    keyBit = ((index >> 12) ^ (index >> 11)
+                              ^ (index >> 10) ^ (index >> 9)) & 1
+                    hashCode = (index & 0x1FF) ^ (keyBit << 3)
+                    buckets[hashCode].append((index, width))
+                selectors[index // 4] |= selector << (6 - index % 4 * 2)
+            selectors.extend(bytes(-len(selectors) % 4))
+            hashes = bytearray(512)
+            chains = bytearray()
+            chainCount = 0
+            for hashCode, entries in enumerate(buckets):
+                if not entries:
+                    continue
+                if len({width for _, width in entries}) == 1:
+                    hashes[hashCode] = entries[0][1]
+                else:
+                    chainCount += 1
+                    if chainCount > 128 or len(entries) > 255:
+                        raise ValueError('Game Freak width hash chains exceed their format limits')
+                    hashes[hashCode] = (-chainCount) & 0xFF
+                    chains.append(len(entries))
+                    for index, width in entries:
+                        chains.extend(struct.pack('>HB', index, width))
+            body = struct.pack(se + '4BIII', *commonWidths, 0,
+                               16, 16 + len(selectors), 16 + len(selectors) + 512)
+            body += bytes(selectors) + bytes(hashes) + bytes(chains)
+            body += bytes(-len(body) % 4)
+        magic = b'HDWC' if self.reversedMagic else b'CWDH'
+        return struct.pack(se + '4sI', magic, len(body) + 8) + body
 
 
     def _saveCMAP(self, block: MappingBlock, nextDataOffset: int) -> bytes:
@@ -726,6 +852,9 @@ class NFTR:
                 raise ValueError('NFTR CWDH blocks cannot be empty')
             size = 0x10 + len(block.widths) * 3
             cwdhSizes.append((size + 3) & ~3)
+        if self.gameFreakWidthData is not None:
+            gameFreakCWDH = self._saveGameFreakCWDH()
+            cwdhSizes = [len(gameFreakCWDH)]
         firstCWDHOffset = cglpOffset + len(cglp)
 
         cmapSizes = []
@@ -746,7 +875,10 @@ class NFTR:
 
         cwdhs = []
         offset = firstCWDHOffset
-        for index, block in enumerate(self.widthBlocks):
+        if self.gameFreakWidthData is not None:
+            cwdhs.append(gameFreakCWDH)
+        for index, block in enumerate(
+                self.widthBlocks if self.gameFreakWidthData is None else []):
             nextOffset = offset + cwdhSizes[index]
             if index + 1 == len(self.widthBlocks):
                 nextDataOffset = 0
@@ -760,7 +892,7 @@ class NFTR:
         for index, block in enumerate(self.mappingBlocks):
             nextOffset = offset + cmapSizes[index]
             if index + 1 == len(self.mappingBlocks):
-                nextDataOffset = 0
+                nextDataOffset = nextOffset + 8 if self._cmapEndAtEOF else 0
             else:
                 nextDataOffset = nextOffset + 8
             cmaps.append(self._saveCMAP(block, nextDataOffset))
@@ -782,7 +914,7 @@ class NFTR:
             self.defaultWidth.charWidth,
             self.encoding,
             cglpOffset + 8,
-            firstCWDHOffset + 8 if self.widthBlocks else 0,
+            firstCWDHOffset + 8 if cwdhs else 0,
             firstCMAPOffset + 8 if self.mappingBlocks else 0,
         )
         if finfSize == 0x20:
@@ -794,12 +926,15 @@ class NFTR:
         body = bytes(finf) + cglp + b''.join(cwdhs) + b''.join(cmaps)
         magic = b'RTFN' if self.reversedMagic else b'NFTR'
         blockCount = 2 + len(cwdhs) + len(cmaps)
+        fileSizeAdjustment = self._fileSizeAdjustment
+        if self.gameFreakWidthData is not None and fileSizeAdjustment:
+            fileSizeAdjustment = cwdhSizes[0] - 16
         header = struct.pack(
             se + '4sHHIHH',
             magic,
             0xFEFF,
             self.version,
-            0x10 + len(body),
+            0x10 + len(body) - fileSizeAdjustment,
             0x10,
             blockCount,
         )

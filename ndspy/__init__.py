@@ -27,7 +27,7 @@ class Version(NamedTuple):
     minor: int
     patch: int
 
-VERSION = Version(4, 3, 0)
+VERSION = Version(4, 3, 1)
 try: VERSION.__class__.__name__ = 'ndspy.version'
 except: pass
 

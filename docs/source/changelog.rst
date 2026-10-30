@@ -26,6 +26,16 @@ can be downloaded from the `Releases page on GitHub
 .. contents:: :local:
 
 
+4.3.1 (Oct. 31, 2026)
+----------------------
+
+*   Added support for Game Freak NFTR fonts used in Pokémon Black, White,
+    Black 2, and White 2, including inline glyph metrics, compact character
+    advance tables, and their file-size and CMAP conventions.
+*   Preserved standard NFTR 1.0 support and validation of declared file sizes.
+*   Based on ndspy-xzonn 4.3.0 and upstream ndspy 4.2.0.
+
+
 4.3.0 (Sept. 19, 2026)
 -----------------------
 
