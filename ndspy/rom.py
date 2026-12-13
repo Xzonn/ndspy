@@ -564,24 +564,26 @@ class NintendoDSRom:
             f.write(d)
 
 
-    def loadArm9(self) -> code.MainCodeFile:
+    def loadArm9(self, *, sectionTableEntrySize: int = 12) -> code.MainCodeFile:
         """
         Create a MainCodeFile object representing the main ARM9 code
         file in this ROM.
         """
         return code.MainCodeFile(self.arm9,
                                  self.arm9RamAddress,
-                                 self.arm9CodeSettingsPointerAddress)
+                                 self.arm9CodeSettingsPointerAddress,
+                                 sectionTableEntrySize=sectionTableEntrySize)
 
 
-    def loadArm7(self) -> code.MainCodeFile:
+    def loadArm7(self, *, sectionTableEntrySize: int = 12) -> code.MainCodeFile:
         """
         Create a MainCodeFile object representing the main ARM7 code
         file in this ROM.
         """
         return code.MainCodeFile(self.arm7,
                                  self.arm7RamAddress,
-                                 self.arm7CodeSettingsPointerAddress)
+                                 self.arm7CodeSettingsPointerAddress,
+                                 sectionTableEntrySize=sectionTableEntrySize)
 
 
     def loadArm9Overlays(self, idsToLoad: Container[int] | None = None) -> dict[int, code.Overlay]:

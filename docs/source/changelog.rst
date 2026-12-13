@@ -26,6 +26,16 @@ can be downloaded from the `Releases page on GitHub
 .. contents:: :local:
 
 
+4.3.2 (Dec. 13, 2026)
+----------------------
+
+*   Fixed loading and saving 16-byte autoload table entries used by Pokémon
+    Black and White Download Play clients, preserving static initializer
+    addresses alongside section data and BSS sizes.
+*   Added entry-size selection to main-code and ROM loading methods, with
+    12-byte entries remaining the default.
+
+
 4.3.1 (Oct. 31, 2026)
 ----------------------
 

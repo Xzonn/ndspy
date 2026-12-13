@@ -58,6 +58,7 @@ class MainCodeFile:
         data: bytearray
         ramAddress: int
         bssSize: int
+        staticInitAddress: int | None
         # There's an implicit first section in the file, which is not
         # defined in the sections table with the others. This attribute
         # will be True if this is that section.
@@ -71,11 +72,13 @@ class MainCodeFile:
             bssSize: int,
             *,
             implicit: bool = False,
+            staticInitAddress: int | None = None,
         ):
             self.data = bytearray(data)
             self.ramAddress = ramAddress
             self.bssSize = bssSize
             self.implicit = implicit
+            self.staticInitAddress = staticInitAddress
 
 
         def __str__(self) -> str:
@@ -86,21 +89,28 @@ class MainCodeFile:
 
         def __repr__(self) -> str:
             data = _common.shortBytesRepr(self.data)
+            initializer = (f', staticInitAddress=0x{self.staticInitAddress:08X}'
+                           if self.staticInitAddress is not None else '')
 
             return (f'{type(self).__name__}({data}'
                     f', 0x{self.ramAddress:08X}'
                     f', 0x{self.bssSize:X}'
-                    f'{", implicit=True" if self.implicit else ""})')
+                    f'{", implicit=True" if self.implicit else ""}{initializer})')
 
 
     sections: list[Section]
     ramAddress: int
     codeSettingsOffs: int | None
+    sectionTableEntrySize: int
 
 
-    def __init__(self, data: bytes, ramAddress: int, codeSettingsPointerAddress: int | None = None):
+    def __init__(self, data: bytes, ramAddress: int, codeSettingsPointerAddress: int | None = None,
+                 *, sectionTableEntrySize: int = 12):
+        if sectionTableEntrySize not in (12, 16):
+            raise ValueError('Section table entries must be 12 or 16 bytes')
         self.sections = []
         self.ramAddress = ramAddress
+        self.sectionTableEntrySize = sectionTableEntrySize
 
         data = codeCompression.decompress(data)
 
@@ -140,29 +150,39 @@ class MainCodeFile:
             fileOffs: int,
             bssSize: int,
             implicit: bool = False,
+            staticInitAddress: int | None = None,
         ) -> None:
             sdata = data[fileOffs : fileOffs + ramLen]
             self.sections.append(self.Section(sdata,
                                               ramAddr,
                                               bssSize,
-                                              implicit=implicit))
+                                              implicit=implicit,
+                                              staticInitAddress=staticInitAddress))
 
         # Implicit first section
         makeSection(ramAddress, dataBegin, 0, 0, implicit=True)
 
         copyTablePos  = copyTableBegin
+        if (copyTableEnd - copyTableBegin) % sectionTableEntrySize:
+            raise ValueError('Section table size is not a multiple of its entry size')
         while copyTablePos < copyTableEnd:
-            secRamAddr, secSize, bssSize = \
-                struct.unpack_from('<3I', data, copyTablePos)
-            copyTablePos += 12
+            staticInitAddress = None
+            if sectionTableEntrySize == 16:
+                secRamAddr, secSize, staticInitAddress, bssSize = \
+                    struct.unpack_from('<4I', data, copyTablePos)
+            else:
+                secRamAddr, secSize, bssSize = \
+                    struct.unpack_from('<3I', data, copyTablePos)
+            copyTablePos += sectionTableEntrySize
 
-            makeSection(secRamAddr, secSize, dataBegin, bssSize)
+            makeSection(secRamAddr, secSize, dataBegin, bssSize,
+                        staticInitAddress=staticInitAddress)
 
             dataBegin += secSize
 
 
     @classmethod
-    def fromCompressed(cls, data: bytes, *args) -> MainCodeFile:
+    def fromCompressed(cls, data: bytes, *args, **kwargs) -> MainCodeFile:
         """
         Create a main code file from compressed code data.
 
@@ -173,26 +193,28 @@ class MainCodeFile:
         Parameters are the same as those of the default constructor.
         """
         data = codeCompression.decompress(data)
-        return cls(data, *args)
+        return cls(data, *args, **kwargs)
 
 
     @classmethod
-    def fromSections(cls, sections: list[Section], ramAddress: int) -> MainCodeFile:
+    def fromSections(cls, sections: list[Section], ramAddress: int,
+                     *, sectionTableEntrySize: int = 12) -> MainCodeFile:
         """
         Create a main code file from a list of sections.
         """
-        self = cls(b'', ramAddress)
+        self = cls(b'', ramAddress, sectionTableEntrySize=sectionTableEntrySize)
         self.sections = sections
         return self
 
 
     @classmethod
-    def fromFile(cls, filePath: str | os.PathLike[str], ramAddress: int) -> MainCodeFile:
+    def fromFile(cls, filePath: str | os.PathLike[str], ramAddress: int,
+                 *, sectionTableEntrySize: int = 12) -> MainCodeFile:
         """
         Load a main code file from a filesystem file.
         """
-        with open(filePath, 'rb') as f:
-            return cls(f.read(), ramAddress)
+        with open(filePath, 'rb') as reader:
+            return cls(reader.read(), ramAddress, sectionTableEntrySize=sectionTableEntrySize)
 
 
     def save(self, *, compress: bool = False) -> bytes:
@@ -214,17 +236,22 @@ class MainCodeFile:
 
         sectionTable = bytearray()
 
+        def packSection(s: MainCodeFile.Section) -> bytes:
+            if self.sectionTableEntrySize == 16:
+                if s.staticInitAddress is None:
+                    raise ValueError('16-byte section entries require a static initializer address')
+                return struct.pack('<4I', s.ramAddress, len(s.data), s.staticInitAddress, s.bssSize)
+            return struct.pack('<3I', s.ramAddress, len(s.data), s.bssSize)
+
         for s in self.sections:
             if s.implicit: continue
             if len(s.data) == 0: continue
-            sectionTable.extend(
-                struct.pack('<3I', s.ramAddress, len(s.data), s.bssSize))
+            sectionTable.extend(packSection(s))
 
         for s in self.sections:
             if s.implicit: continue
             if len(s.data) != 0: continue
-            sectionTable.extend(
-                struct.pack('<3I', s.ramAddress, len(s.data), s.bssSize))
+            sectionTable.extend(packSection(s))
 
         sectionTableOffset = len(data)
         data.extend(sectionTable)
@@ -289,7 +316,7 @@ class MainCodeFile:
             while match is not None:
                 possibleTableStart, = struct.unpack_from('<I', data, match - 4)
                 if (possibleTableStart % 4 == 0
-                        and (expectedTableEnd - possibleTableStart) % 12 == 0
+                        and (expectedTableEnd - possibleTableStart) % self.sectionTableEntrySize == 0
                         and expectedTableEnd - possibleTableStart < 0x100):
                     # Probably a match
                     return match - 4
@@ -311,8 +338,10 @@ class MainCodeFile:
 
 
     def __repr__(self) -> str:
+        entrySize = (f', sectionTableEntrySize={self.sectionTableEntrySize}'
+                     if self.sectionTableEntrySize != 12 else '')
         return (f'{type(self).__name__}.fromSections({self.sections!r}'
-                f', 0x{self.ramAddress:08X})')
+                f', 0x{self.ramAddress:08X}{entrySize})')
 
 
 class Overlay:
