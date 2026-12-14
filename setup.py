@@ -5,7 +5,7 @@ with open('README.md', 'r', encoding='utf-8') as fh:
 
 setuptools.setup(
     name='ndspy-xzonn',
-    version='4.3.2',
+    version='4.3.3',
     author='RoadrunnerWMC',
     maintainer='Xzonn',
     maintainer_email='Xzonn@outlook.com',

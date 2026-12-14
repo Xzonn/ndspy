@@ -44,6 +44,8 @@ class BMG:
     A class representing a BMG file.
     """
     messages: list[Message]
+    messageIDs: list[int] | None
+    mid1Attributes: bytes
     instructions: list[bytes]
     labels: list[tuple[int, int]]
     scripts: list[tuple[int, int]]
@@ -59,6 +61,8 @@ class BMG:
     def __init__(self, data: bytes | None = None, *, id: int = 0):
 
         self.messages = []
+        self.messageIDs = None
+        self.mid1Attributes = b'\x10\0\0\0\0\0'
         self.instructions = []
         self.labels = []
         self.scripts = []
@@ -118,6 +122,10 @@ class BMG:
             nonlocal DAT1
             DAT1 = data[offset + 8 : offset + length]
 
+        def parseMID1(offset: int, length: int) -> None:
+            count, self.mid1Attributes = struct.unpack_from(se + 'H6s', data, offset + 8)
+            self.messageIDs = list(struct.unpack_from(se + f'{count}I', data, offset + 16))
+
         self.instructions = []
         self.labels = []
         def parseFLW1(offset: int, length: int) -> None:
@@ -157,6 +165,8 @@ class BMG:
                 parseINF1(offset, sectionLen)
             elif sectionMagic == b'DAT1':
                 parseDAT1(offset, sectionLen)
+            elif sectionMagic == b'MID1':
+                parseMID1(offset, sectionLen)
             elif sectionMagic == b'FLW1':
                 parseFLW1(offset, sectionLen)
             elif sectionMagic == b'FLI1':
@@ -210,6 +220,8 @@ class BMG:
         labels: list[tuple[int, int]] | None = None,
         scripts: list[tuple[int, int]] | None = None,
         *,
+        messageIDs: list[int] | None = None,
+        mid1Attributes: bytes = b'\x10\0\0\0\0\0',
         id: int = 0,
     ) -> BMG:
         """
@@ -217,6 +229,8 @@ class BMG:
         """
         self = cls(id=id)
         self.messages = messages
+        self.messageIDs = messageIDs
+        self.mid1Attributes = mid1Attributes
 
         if instructions is not None:
             self.instructions = instructions
@@ -324,6 +338,14 @@ class BMG:
         numSections = 2
         data.extend(INF1)
         data.extend(DAT1)
+        if self.messageIDs is not None:
+            count = len(self.messageIDs)
+            MID1 = bytearray((16 + 4 * count + 31) & ~31)
+            struct.pack_into(se + '4sIH6s', MID1, 0,
+                b'MID1', len(MID1), count, self.mid1Attributes)
+            struct.pack_into(se + f'{count}I', MID1, 16, *self.messageIDs)
+            numSections += 1
+            data.extend(MID1)
         if self.instructions or self.labels:
             numSections += 1
             data.extend(FLW1)
@@ -375,6 +397,9 @@ class BMG:
                 p = 'scripts='
             args.append(p + repr(self.scripts))
 
+        if self.messageIDs is not None:
+            args.append(f'messageIDs={self.messageIDs!r}')
+            args.append(f'mid1Attributes={self.mid1Attributes!r}')
         args.append(f'id={self.id:#x}')
 
         return (f'{type(self).__name__}.fromMessages('

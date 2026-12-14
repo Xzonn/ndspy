@@ -26,6 +26,13 @@ can be downloaded from the `Releases page on GitHub
 .. contents:: :local:
 
 
+4.3.3 (Dec. 15, 2026)
+----------------------
+
+*   Added support for reading and writing BMG ``MID1`` sections, preserving
+    message IDs and section attributes.
+
+
 4.3.2 (Dec. 13, 2026)
 ----------------------
 
